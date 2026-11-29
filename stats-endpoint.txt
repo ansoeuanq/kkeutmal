@@ -1,1 +1,1 @@
-https://joshua-syntax-plates-magical.trycloudflare.com
+https://api.trycloudflare.com
