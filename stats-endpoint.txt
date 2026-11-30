@@ -1,1 +1,1 @@
-https://indication-consortium-intensity-gibson.trycloudflare.com
+https://api.trycloudflare.com
