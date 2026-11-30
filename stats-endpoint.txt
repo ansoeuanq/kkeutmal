@@ -1,1 +1,1 @@
-https://hudson-acre-increased-champion.trycloudflare.com
+https://api.trycloudflare.com
