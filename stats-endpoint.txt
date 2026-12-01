@@ -1,1 +1,1 @@
-https://marker-retreat-harmony-much.trycloudflare.com
+https://api.trycloudflare.com
