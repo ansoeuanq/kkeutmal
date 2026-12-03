@@ -1,1 +1,1 @@
-https://citation-seeing-wonder-preferences.trycloudflare.com
+https://api.trycloudflare.com
