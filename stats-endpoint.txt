@@ -1,1 +1,1 @@
-https://attendance-with-demonstrates-scanner.trycloudflare.com
+https://api.trycloudflare.com
