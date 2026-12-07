@@ -1,1 +1,1 @@
-https://api.trycloudflare.com
+https://judges-borders-reed-electro.trycloudflare.com
