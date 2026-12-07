@@ -1,1 +1,1 @@
-https://book-legacy-concluded-diagnosis.trycloudflare.com
+https://api.trycloudflare.com
