@@ -1,1 +1,1 @@
-https://demonstration-commons-rat-storm.trycloudflare.com
+https://api.trycloudflare.com
