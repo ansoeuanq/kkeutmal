@@ -1,1 +1,1 @@
-https://api.trycloudflare.com
+https://applicants-pound-abstracts-partial.trycloudflare.com
