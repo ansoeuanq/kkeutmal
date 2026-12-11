@@ -1,1 +1,1 @@
-https://enjoying-tub-howard-glossary.trycloudflare.com
+https://api.trycloudflare.com
