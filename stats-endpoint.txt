@@ -1,1 +1,1 @@
-https://setup-written-meat-cash.trycloudflare.com
+https://api.trycloudflare.com
