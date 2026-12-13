@@ -1,1 +1,1 @@
-https://api.trycloudflare.com
+https://solo-buyer-call-les.trycloudflare.com
