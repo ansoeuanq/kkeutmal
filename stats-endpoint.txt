@@ -1,1 +1,1 @@
-https://contracts-temporary-peer-recommend.trycloudflare.com
+https://api.trycloudflare.com
