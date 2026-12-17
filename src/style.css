@@ -252,3 +252,4 @@ input[type='text'] {
 .name-dialog input { width: 100%; box-sizing: border-box; min-height: 2.75rem; padding: 0 0.75rem; border: 1px solid var(--line); background: var(--paper); color: var(--ink); font: inherit; font-size: 1.1rem; }
 .name-dialog .error { min-height: 1.4em; margin: 0.4rem 0 0.6rem; font-size: 0.9rem; }
 .name-dialog .button { width: 100%; }
+.name-dialog .button + .button { margin-top: 0.6rem; }

@@ -1,7 +1,9 @@
-// 화면 동작. 규칙과 수 선택은 engine.js, 학습은 learn.js 에 있다.
-import { buildDict, candidates, chooseMove, createContext, isEarly, lastCharOf, posOf, shardOf, startsOf, validate } from './engine.js';
-import { merge, parseModel, update } from './learn.js';
-import { RULES, contextOptions, modelFile, modelKey } from './rules.js';
+// 화면 동작. 규칙과 수 선택은 engine.js 에 있고, 사전이 필요한 계산은 워커(brain.js)에 물어본다(ask).
+import { createAsk } from './ask.js';
+import { dataUrl } from './brain.js';
+import { isEarly, lastCharOf, shardOf, startsOf } from './engine.js';
+import { addResult, parseRecord, recordText } from './record.js';
+import { RULES, modelFile, modelKey } from './rules.js';
 import { cleanName, createReporter } from './stats.js';
 import { VERSION } from './version.js';
 
@@ -9,10 +11,6 @@ const $ = (id) => document.getElementById(id);
 const TYPE_LABEL = ['', '방언', '북한어', '옛말'];
 // 구분 코드 → 표시할 이름들. 구는 구분 코드에 4가 더해져 있다.
 const kinds = (code) => [TYPE_LABEL[code & 3], code >= 4 ? '구' : ''].filter(Boolean);
-// 룰마다 좋은 글자가 달라 모델을 따로 둔다. 자가 대국과 스파링으로 배운 것을 합친 모델 하나다.
-const MODEL_KEYS = Object.keys(RULES);
-// 이 브라우저에 쌓는 누적의 저장 이름. 사전이 바뀌어 v2 부터 새로 쌓았다.
-const storageKey = (key) => `kkeutmal.model.${key}.v2`;
 const SETTINGS_KEY = 'kkeutmal.settings.v1';
 const CHOICES = { level: ['easy', 'normal', 'hard'], first: ['me', 'bot'], tab: ['play', 'hint'], rule: Object.keys(RULES) };
 
@@ -36,25 +34,17 @@ const settings = loadSettings();
 const saveSettings = () => storage.set(SETTINGS_KEY, JSON.stringify(settings));
 
 // ── 플레이어와 판 결과 모으기 ──
-// 처음 열 때 이름을 한 번 정한다(바꿀 수 없다). 같은 이름이 여럿일 수 있어 기기마다 무작위 번호도 둔다.
+// 이름은 처음 열 때 정하거나 미룰 수 있고, 언제든 바꿀 수 있다. 같은 이름이 여럿일 수 있어 기기마다 무작위 번호를 둔다.
 const PLAYER_KEY = 'kkeutmal.player.v1';
 const reporter = createReporter({ storage, endpointList: 'https://ansoeuanq.github.io/kkeutmal/stats-endpoint.txt' });
 let player = null;
 try { player = JSON.parse(storage.get(PLAYER_KEY)); } catch { /* 처음 온 사람 */ }
 
-let dict;
-const fileModels = {}; // 미리 학습해 둔 모델
-const localModels = {}; // 이 브라우저에서 사람과 둔 판의 누적
-const modelFor = (key) => merge(fileModels[key], localModels[key]);
-const contexts = new Map();
-// 지금 고른 룰로 정해지는 판의 조건: 쓸 사전(ctx)과 모델 이름(key)
-function playOf() {
-  if (!contexts.has(settings.rule)) {
-    if (contexts.size >= 2) contexts.delete(contexts.keys().next().value); // 걸러 낸 사전은 크므로 둘만 둔다
-    contexts.set(settings.rule, createContext(dict, contextOptions(dict, settings.rule)));
-  }
-  return { ctx: contexts.get(settings.rule), key: modelKey(settings.rule) };
-}
+const WORKER_URL = new URL('./worker.js', import.meta.url).href;
+const ask = createAsk(() => new Worker(WORKER_URL, { type: 'module' }), async () => (await import('./brain.js')).createBrain());
+
+const RECORD_KEY = 'kkeutmal.record.v1';
+let record = parseRecord(storage.get(RECORD_KEY));
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -79,11 +69,29 @@ function wordCells(word, linkFirst) {
   return box;
 }
 
-function showLearned() {
-  const n = (count) => count.toLocaleString('ko-KR');
-  const { key } = playOf();
-  $('learned').textContent = `봇이 배운 판: ${RULES[settings.rule].name} ${n(fileModels[key].games)}판, 이 브라우저에서 ${n(localModels[key].games)}판`;
+const count = (n) => n.toLocaleString('ko-KR');
+
+// 지금 룰의 사전과 모델을 준비시키고, 준비되면 무엇을 아는 봇인지 보여 준다. 준비하는 동안에도 화면은 움직인다.
+async function loadRule() {
+  const { rule } = settings;
+  $('status').classList.remove('error');
+  $('status').textContent = '사전을 읽는 중이에요…';
+  $('learned').textContent = '';
+  try {
+    const { words, kinds: known, games } = await ask('load', { rule });
+    if (rule !== settings.rule) return; // 그사이 룰을 바꿨다
+    const extra = known.map((kind) => TYPE_LABEL[kind]).join(', ');
+    $('status').textContent = `${RULES[rule].name}의 말 ${count(words)}개를 아는 봇이에요.${extra ? ` ${extra}도 알아요.` : ''}`;
+    $('learned').textContent = `봇이 배운 판: ${RULES[rule].name} ${count(games)}판`;
+  } catch (error) {
+    if (rule !== settings.rule) return;
+    $('status').textContent = `사전을 읽지 못했어요 (${error.message}). 인터넷 연결을 확인하고 새로 고쳐 주세요.`;
+    $('status').classList.add('error');
+    throw error;
+  }
 }
+
+const showRecord = () => { $('record').textContent = recordText(record); };
 
 // ── 대결 ──
 
@@ -95,17 +103,12 @@ function newGame(event) {
   const form = new FormData($('setup'));
   Object.assign(settings, { level: form.get('level'), first: form.get('first') });
   saveSettings();
-  const play = playOf();
-  showLearned();
   game = {
-    ctx: play.ctx,
+    rule: settings.rule,
     level: settings.level,
     first: settings.first,
-    key: play.key,
-    model: modelFor(play.key),
     used: new Set(),
     last: null,
-    given: { me: [], bot: [] },
     over: false,
   };
   lockHintTab();
@@ -118,18 +121,20 @@ function newGame(event) {
   else myTurn();
 }
 
-function place(word, who) {
+// 지금 판의 상태를 붙여 워커에 묻는다
+const askGame = (op, more = {}) => ask(op, { rule: game.rule, last: game.last, used: [...game.used], ...more });
+
+// move: 워커가 준 { word, type(구분 코드), part(품사) }
+function place({ word, type, part }, who) {
   const linkFirst = game.last !== null;
   game.used.add(word);
   game.lastMove = Date.now();
   if (game.used.size === 1) sendPlaying(); // 판이 시작됐다
   game.last = lastCharOf(word);
-  game.given[who].push(game.last);
   lockHintTab();
   const name = who === 'me' ? '나' : '봇';
   const label = el('span', { className: 'who', textContent: name });
-  for (const kind of kinds(game.ctx.dict.types.get(word))) label.append(el('span', { className: 'tag', textContent: kind }));
-  const part = posOf(game.ctx.dict, word);
+  for (const kind of kinds(type)) label.append(el('span', { className: 'tag', textContent: kind }));
   if (part) label.append(el('span', { className: 'tag part', textContent: part }));
   // 단어마다 '뜻' 버튼: 누르면 그 단어의 뜻풀이를 아래에 펼친다
   const def = el('p', { className: 'def', hidden: true });
@@ -150,40 +155,41 @@ function setBusy(busy) {
   for (const control of $('move').querySelectorAll('input, button')) control.disabled = busy;
 }
 
-// 처음 6단어(각자 3번)는 한방단어를 낼 수 없다 (한방단어를 허용하는 규칙에서만 달라진다)
-const early = () => ({ early: isEarly(game.used) });
+// 사전을 읽지 못했거나 계산이 실패했다. 판은 그대로 두고, 다시 해 볼 수 있게 한다.
+function failed(error) {
+  $('start-hint').textContent = '봇에게 물어보지 못했어요. 새 판을 시작하거나 새로 고쳐 주세요.';
+  $('move-error').textContent = error.message;
+}
 
 function myTurn() {
-  if (!candidates(game.ctx, game.last, game.used, early()).length) {
-    finish('bot', `${startText(game.last)} 시작하는 단어가 사전에 남아 있지 않아요.`, 'me-stuck');
-    return;
-  }
   $('start-hint').textContent = (game.last === null
     ? '아무 단어로나 시작하세요.'
     : `${startText(game.last)} 시작하는 단어를 내세요.`)
-    + (game.ctx.hanbang && isEarly(game.used) ? ' 처음 3번은 한방단어를 쓸 수 없어요.' : '');
+    + (isEarly(game.used) ? ' 처음 3번은 한방단어를 쓸 수 없어요.' : '');
   setBusy(false);
   $('move-input').focus();
 }
 
-function botTurn() {
+async function botTurn() {
   const current = game;
   setBusy(true);
   $('start-hint').textContent = '봇이 생각하고 있어요…';
-  setTimeout(() => {
-    if (current !== game) return; // 그사이 새 판을 시작했다
-    const word = chooseMove(game.ctx, game.last, game.used, game.model, game.level, early());
-    if (word === null) {
+  try {
+    const [move] = await Promise.all([askGame('reply', { level: game.level }), new Promise((resolve) => setTimeout(resolve, 300))]);
+    if (current !== game || game.over) return; // 그사이 새 판을 시작했다
+    if (!move) {
       finish('me', `봇이 ${startText(game.last)} 시작하는 단어를 찾지 못했어요.`, 'bot-stuck');
       return;
     }
-    place(word, 'bot');
-    myTurn();
-  }, 300);
+    place(move, 'bot');
+    if (move.stuck) finish('bot', `${startText(game.last)} 시작하는 단어가 사전에 남아 있지 않아요.`, 'me-stuck');
+    else myTurn();
+  } catch (error) {
+    if (current === game) failed(error);
+  }
 }
 
 const REASON = {
-  NOT_IN_DICT: () => '사전에 없는 단어예요.',
   NOT_IN_RULE: (word) => {
     if (settings.rule === 'kkt' && word.length !== 3) return '쿵쿵따는 3글자 말만 쓸 수 있어요.';
     return `${RULES[settings.rule].name}의 사전에 없는 말이에요 (${RULES[settings.rule].allowed}).`;
@@ -193,40 +199,51 @@ const REASON = {
   HANBANG: () => '한방단어는 쓸 수 없어요.',
   EARLY_HANBANG: () => '처음 3번은 한방단어를 쓸 수 없어요.',
 };
+REASON.NOT_IN_DICT = REASON.NOT_IN_RULE; // 공개판 사전에는 룰이 쓰지 않는 말이 아예 없어 둘을 가르지 못한다
 
-function submitMove(event) {
+async function submitMove(event) {
   event.preventDefault();
   const word = $('move-input').value.trim();
   if (!word) return;
-  const reason = validate(game.ctx, word, game.last, game.used, early());
-  if (reason) {
-    $('move-error').textContent = REASON[reason](word);
-    $('move-input').select();
-    return;
-  }
+  const current = game;
+  if (current.checking) return; // 한 번 누른 말을 아직 확인하는 중이다
+  current.checking = true;
   $('move-error').textContent = '';
-  $('move-input').value = '';
-  place(word, 'me');
-  botTurn();
+  try {
+    const move = await askGame('check', { word });
+    if (current !== game || game.over) return;
+    if (move.reason) {
+      $('move-error').textContent = REASON[move.reason](word);
+      $('move-input').select();
+      return;
+    }
+    $('move-input').value = '';
+    place(move, 'me');
+    botTurn();
+  } catch (error) {
+    if (current === game) failed(error);
+  } finally {
+    current.checking = false;
+  }
 }
 
-function giveUp() {
-  const type = (word) => game.ctx.dict.types.get(word);
-  const examples = game.last === null ? [] : candidates(game.ctx, game.last, game.used, early())
-    .sort((a, b) => type(a) - type(b)).slice(0, 3);
+async function giveUp() {
+  const current = game;
+  setBusy(true);
+  const examples = game.last === null ? [] : await askGame('examples').catch(() => []);
+  if (current !== game || game.over) return;
   finish('bot', examples.length ? `낼 수 있었던 단어: ${examples.join(', ')}` : '포기했어요.', 'give-up');
 }
 
 // end: 'me-stuck'(내가 이을 말이 없음) | 'bot-stuck'(봇이 이을 말이 없음) | 'give-up'(포기)
 function finish(winner, reason, end) {
-  const loser = winner === 'me' ? 'bot' : 'me';
   game.over = true;
   lockHintTab();
   report(winner, end);
   checkVersion(); // 판 도중이라 미뤄 둔 업데이트가 있으면 이제 보여 준다
-  update(localModels[game.key], game.given[winner], game.given[loser]);
-  storage.set(storageKey(game.key), JSON.stringify(localModels[game.key]));
-  showLearned();
+  record = addResult(record, game.level, winner === 'me');
+  storage.set(RECORD_KEY, JSON.stringify(record));
+  showRecord();
   $('result').textContent = `${winner === 'me' ? '이겼어요.' : '졌어요.'} ${reason}`;
   $('result').classList.toggle('lost', winner === 'bot');
   $('result').hidden = false;
@@ -243,7 +260,7 @@ function report(winner, end) {
     id: player.id,
     name: player.name,
     at: new Date().toISOString(),
-    rule: settings.rule,
+    rule: game.rule,
     trained: null, // 자가 대국과 스파링을 합친 봇 하나라 학습 방식을 따로 적지 않는다
     level: game.level,
     first: game.first,
@@ -260,10 +277,23 @@ function showPlayer() {
   $('stats-off').checked = reporter.isOff();
 }
 
-// 이름을 정할 때까지 닫히지 않는 창. 정한 이름은 바꿀 수 없다.
+const GUEST = '손님'; // 이름을 정하지 않은 사람
+
+// 이름을 정하거나 바꾼다. 미루면 '손님'으로 둔다. 기기 번호는 그대로라 이름을 바꿔도 기록이 이어진다.
+function setName(name) {
+  player = { id: player?.id ?? crypto.randomUUID(), name };
+  storage.set(PLAYER_KEY, JSON.stringify(player));
+  showPlayer();
+}
+
 function askName() {
+  $('name-input').value = player && player.name !== GUEST ? player.name : '';
+  $('name-error').textContent = '';
+  $('name-dialog').showModal();
+}
+
+function wireName() {
   const dialog = $('name-dialog');
-  dialog.addEventListener('cancel', (event) => event.preventDefault()); // Esc 로 닫지 못하게
   $('name-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const name = cleanName($('name-input').value);
@@ -272,13 +302,16 @@ function askName() {
       $('name-input').focus();
       return;
     }
-    player = { id: crypto.randomUUID(), name };
-    storage.set(PLAYER_KEY, JSON.stringify(player));
-    showPlayer();
+    setName(name);
     dialog.close();
-    $('move-input').focus();
   });
-  dialog.showModal();
+  $('name-later').addEventListener('click', () => dialog.close());
+  // 정하지 않고 닫았다(나중에 정하기, Esc)
+  dialog.addEventListener('close', () => {
+    if (!player) setName(GUEST);
+    if (!$('move').hidden) $('move-input').focus();
+  });
+  $('rename').addEventListener('click', askName);
 }
 
 // ── 뜻풀이 ──
@@ -361,6 +394,7 @@ function buildRuleBar() {
     const button = el('button', { type: 'button', value: rule, textContent: name });
     button.addEventListener('click', () => {
       showRule(rule);
+      prepare();
       hints?.reset();
       newGame();
     });
@@ -442,34 +476,29 @@ function setupApp() {
   $('install-ios').hidden = navigator.standalone !== false;
 }
 
+// 룰을 준비하고, 인터넷이 없어도 열리도록 쓰는 파일을 서비스 워커에 알린다.
+// 서비스 워커가 켜지기 전에 받은 파일(이 화면, 스크립트, 사전)은 저장되지 않았기 때문이다. 작은 모델은 모든 룰의 것을 알린다.
+function prepare() {
+  return loadRule().then(() => {
+    navigator.serviceWorker?.ready.then(({ active }) => active.postMessage([
+      location.href, WORKER_URL, dataUrl('words.txt'), ...Object.keys(RULES).map((rule) => dataUrl(modelFile(modelKey(rule)))),
+      ...performance.getEntriesByType('resource').map((entry) => entry.name),
+    ]));
+  }).catch(() => {}); // 못 읽은 까닭은 loadRule 이 화면에 적었다
+}
+
 async function init() {
   setupApp();
-  try {
-    const response = await fetch('data/words.txt');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    dict = buildDict(await response.text());
-  } catch (error) {
-    $('status').textContent = `사전을 읽지 못했어요 (${error.message}). 프로젝트 폴더에서 npm run serve 를 실행하고 나오는 주소로 열어 주세요.`;
-    $('status').classList.add('error');
-    return;
-  }
-  // 모델 파일이 없으면 빈 모델로 시작한다.
-  await Promise.all(MODEL_KEYS.map(async (key) => {
-    fileModels[key] = parseModel(await fetch(`data/${modelFile(key)}`).then((r) => (r.ok ? r.text() : null)).catch(() => null));
-    localModels[key] = parseModel(storage.get(storageKey(key)));
-  }));
-
-  // 표준국어대사전에만 있는 명사(출처에 우리말샘 비트가 없는 말)는 사전 룰에서만 쓰이므로 세지 않는다
-  let outside = 0;
-  for (const source of dict.src.values()) if (!(source & 1)) outside++;
-  $('status').textContent = `우리말샘에서 뽑은 말 ${(dict.types.size - outside).toLocaleString('ko-KR')}개를 아는 봇이에요. 방언, 북한어, 옛말도 알아요.`;
   $('setup').elements.level.value = settings.level;
   $('setup').elements.first.value = settings.first;
   // 추천 화면 코드는 첫 화면에 추천 탭이 있을 때만 불러온다
-  if ($('panel-hint')) hints = (await import('./hint.js')).setupHints({ $, el, settings, playOf, modelFor, startText, fillDef, TYPE_LABEL });
+  if ($('panel-hint')) hints = (await import('./hint.js')).setupHints({ $, el, settings, startText, fillDef, TYPE_LABEL });
   buildRuleBar();
   showRule(settings.rule);
   wire();
+  wireName();
+  showRecord();
+  prepare();
   document.querySelector('main').inert = false;
   showTab(settings.tab);
   newGame();
@@ -482,10 +511,6 @@ async function init() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkVersion(); });
   setInterval(checkVersion, 2 * 60 * 1000);
   setInterval(sendPlaying, 30 * 1000);
-  // 서비스 워커가 켜지기 전에 받은 파일(이 화면, 스크립트, 사전, 모델)도 저장해 두게 목록을 넘긴다
-  navigator.serviceWorker?.ready.then(({ active }) => active.postMessage(
-    [location.href, ...performance.getEntriesByType('resource').map((entry) => entry.name)],
-  ));
 }
 
 init();

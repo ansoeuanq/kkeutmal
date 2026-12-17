@@ -22,22 +22,44 @@ export function createReporter({ storage, fetch = globalThis.fetch, endpointList
   const isOff = () => storage.get(OFF_KEY) === '1';
   let flushing = null;
 
+  // 서버 주소. 한 번 읽으면 이 화면이 열려 있는 동안 기억하고, 그 주소가 죽으면(터널이 바뀜) 다시 읽는다.
+  let base = null;
+  async function endpoint() {
+    const text = (await (await fetch(`${endpointList}?t=${Date.now()}`, { cache: 'no-store' })).text()).trim();
+    return /^https:\/\/[\w.-]+$/.test(text) ? text : null; // 서버가 아직 주소를 적지 않았으면 null
+  }
+
+  async function post(path, body) {
+    for (;;) {
+      const remembered = base !== null;
+      base ??= await endpoint();
+      if (base === null) return null;
+      let failure;
+      try {
+        const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: true });
+        // 502 와 520 이상은 우리 서버가 아니라 Cloudflare 가 "터널 너머에 닿지 않는다"고 답한 것이다
+        if (response.status !== 502 && response.status < 520) return response;
+        failure = response;
+      } catch (error) { failure = error; }
+      base = null;
+      if (!remembered) { // 막 읽은 주소인데도 안 되면 서버가 꺼진 것이다
+        if (failure instanceof Error) throw failure;
+        return failure;
+      }
+    }
+  }
+
   async function send() {
-    const list = read();
-    if (!list.length) return;
-    // 주소 파일은 공개 주소의 캐시를 피해서 매번 새로 읽는다
-    const base = (await (await fetch(`${endpointList}?t=${Date.now()}`, { cache: 'no-store' })).text()).trim();
-    if (!/^https:\/\/[\w.-]+$/.test(base)) return; // 서버가 아직 주소를 적지 않았다
-    while (list.length) {
-      const response = await fetch(`${base}/api/games`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(list[0]),
-        keepalive: true,
-      });
-      if (response.status >= 500) break; // 서버 문제: 다음에 다시
-      list.shift(); // 받았거나(2xx) 잘못된 결과라 거절당했다(4xx): 다시 보내지 않는다
-      write(list);
+    for (let list = read(); list.length; list = read()) {
+      const body = JSON.stringify(list[0]);
+      const response = await post('/api/games', body);
+      // 서버 문제(5xx)이거나 잠시 막힌 것(408·429)이면 남겨 두고 다음에 다시 보낸다
+      if (!response || response.status >= 500 || response.status === 408 || response.status === 429) return;
+      // 받았거나(2xx) 잘못된 결과라 거절당했다(4xx): 그 판만 지운다. 보내는 사이에 쌓인 판을 덮어쓰지 않게 목록을 새로 읽는다.
+      const now = read();
+      const at = now.findIndex((result) => JSON.stringify(result) === body);
+      if (at >= 0) write(now.filter((_, i) => i !== at));
+      if (at >= 0 && read().length >= now.length) return; // 저장이 막혀 지우지 못했다: 같은 판을 되풀이해 보내지 않는다
     }
   }
 
@@ -56,9 +78,7 @@ export function createReporter({ storage, fetch = globalThis.fetch, endpointList
     async playing(info) {
       if (isOff()) return;
       try {
-        const base = (await (await fetch(`${endpointList}?t=${Date.now()}`, { cache: 'no-store' })).text()).trim();
-        if (!/^https:\/\/[\w.-]+$/.test(base)) return;
-        await fetch(`${base}/api/playing`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(info) });
+        await post('/api/playing', JSON.stringify(info));
       } catch { /* 다음 신호에 다시 */ }
     },
     pending: () => read().length,

@@ -93,11 +93,13 @@ function analyze(dict, hanbang, dead) {
   const nodes = new Set(endsByFirst.keys());
   for (const ends of endsByFirst.values()) for (const end of ends) nodes.add(end);
 
+  const succs = new Map(); // 글자 → 그 글자를 받아 넘길 수 있는 끝 글자들
   const preds = new Map(); // 끝 글자 → 그 글자를 넘길 수 있는 글자들
   const remaining = new Map(); // 아직 '이김'으로 판정되지 않은 갈 곳의 수
   for (const ch of nodes) {
     const succ = new Set();
     for (const s of startsOf(ch)) for (const end of endsByFirst.get(s) ?? []) succ.add(end);
+    succs.set(ch, succ);
     remaining.set(ch, succ.size);
     for (const end of succ) {
       if (!preds.has(end)) preds.set(end, []);
@@ -120,7 +122,45 @@ function analyze(dict, hanbang, dead) {
       else if (remaining.set(p, remaining.get(p) - 1).get(p) === 0) settle(p, 'L', d);
     }
   }
-  return { status, depth };
+  return { status, depth, early: hanbang ? analyzeEarly(succs, dead, { status, depth }) : [] };
+}
+
+// 처음 6단어의 한방 금지까지 넣은 판정. early[n] 은 단어가 n 개 나온 뒤 글자를 받은 상대(사람)의 승패다(n = 1 … 5).
+// 6개가 나온 뒤는 제한이 없어 위의 판정과 같으므로, 거기서부터 한 수씩 거슬러 올라가며 푼다. O(10 × 글자 사이의 길 수).
+// 초반에는 한방단어로만 이을 수 있는 글자를 받아도 바로 막힌다. 봇은 그런 '함정'을 다른 수가 있으면 넘기지 않으므로,
+// 사람 차례(them)와 봇 차례(me)를 따로 푼다.
+function analyzeEarly(succs, dead, open) {
+  const solveFor = (next, avoidTraps) => {
+    const status = new Map();
+    const depth = new Map();
+    for (const [ch, succ] of succs) {
+      let win = Infinity; // 가장 빨리 이기는 길
+      let lose = 0; // 가장 오래 버티는 길
+      let unsure = false;
+      let trap = false;
+      for (const end of succ) {
+        if (dead.has(end)) continue;
+        const s = next.status.get(end);
+        const d = next.depth.get(end) + 1;
+        if (s === 'L' && d === 1 && avoidTraps) trap = true;
+        else if (s === 'L') win = Math.min(win, d);
+        else if (s === 'W') lose = Math.max(lose, d);
+        else unsure = true;
+      }
+      if (trap && !unsure && !lose) win = Math.min(win, 1); // 함정밖에 없으면 넘긴다
+      if (win < Infinity) { status.set(ch, 'W'); depth.set(ch, win); }
+      else if (!unsure) { status.set(ch, 'L'); depth.set(ch, lose); }
+    }
+    return { status, depth };
+  };
+  const early = [];
+  let me = open;
+  let them = open;
+  for (let n = EARLY_PLIES - 1; n >= 1; n--) {
+    [me, them] = [solveFor(them, true), solveFor(me, false)];
+    early[n] = them;
+  }
+  return early;
 }
 
 const allowed = (ctx, word) => ctx.hanbang || !ctx.dead.has(lastCharOf(word));
@@ -130,6 +170,8 @@ const allowed = (ctx, word) => ctx.hanbang || !ctx.dead.has(lastCharOf(word));
 export const EARLY_PLIES = 6;
 export const isEarly = (used) => used.size < EARLY_PLIES;
 const earlyBlocked = (ctx, end, early) => early && ctx.dead.has(end);
+// 지금까지 나온 단어 수(초반 제한을 따질 때만). 6이면 제한이 풀린 것이다.
+const phaseOf = (ctx, used, early) => (early && ctx.hanbang ? Math.min(used.size, EARLY_PLIES) : EARLY_PLIES);
 
 export function candidates(ctx, lastChar, used, { early = false } = {}) {
   const pools = lastChar === null
@@ -180,8 +222,9 @@ function groupsOf(ctx, first) {
 
 // 글자 lastChar 를 받았을 때 넘길 수 있는 끝 글자들. 판정과 깊이도 판과 무관하므로 좋은 순서로 미리 정렬해 둔다.
 // 매 수마다 단어 전체를 훑지 않고 이 묶음만 훑는다 (단어 수만 개 → 끝 글자 수백 개).
-function endsFor(ctx, lastChar) {
-  const key = lastChar ?? '';
+// phase: 지금까지 나온 단어 수(phaseOf). 초반에는 한방단어 묶음이 빠지고 판정도 초반 것을 쓴다.
+function endsFor(ctx, lastChar, phase = EARLY_PLIES) {
+  const key = phase < EARLY_PLIES ? `${phase}${lastChar ?? ''}` : lastChar ?? '';
   let ends = ctx.ends.get(key);
   if (!ends) {
     const merged = new Map(); // 끝 글자 → 단어 묶음들 (두음법칙으로 시작 글자가 둘이면 묶음도 둘)
@@ -191,15 +234,22 @@ function endsFor(ctx, lastChar) {
         merged.get(end).push(words);
       }
     }
-    ends = { win: [], open: [], risk: [] };
+    ends = { win: [], open: [], risk: [], trap: [] };
+    const { status, depth } = ctx.early[phase + 1] ?? ctx; // 이 수를 낸 다음 사람의 자리
     for (const [end, pools] of merged) {
-      const s = ctx.status.get(end);
-      ends[s === 'L' ? 'win' : s === 'W' ? 'risk' : 'open'].push({ end, pools, depth: ctx.depth.get(end) ?? 0 });
+      if (phase < EARLY_PLIES && ctx.dead.has(end)) continue;
+      const s = status.get(end);
+      const group = { end, pools, depth: depth.get(end) ?? 0 };
+      if (phase < EARLY_PLIES - 1 && s === 'L' && group.depth === 0) ends.trap.push(group); // 초반의 함정 (analyzeEarly)
+      else ends[s === 'L' ? 'win' : s === 'W' ? 'risk' : 'open'].push(group);
     }
-    ends.win.sort((a, b) => a.depth - b.depth || byEnd(a, b)); // 빨리 이기는 것부터
+    // 빨리 이기는 것부터. 다만 초반에는 판이 한두 수에 끝나지 않게 오래 걸리는 것부터 (한방 금지와 같은 뜻)
+    const pace = phase < EARLY_PLIES - 1 ? -1 : 1;
+    ends.win.sort((a, b) => pace * (a.depth - b.depth) || byEnd(a, b));
     ends.open.sort(byEnd);
     ends.risk.sort((a, b) => b.depth - a.depth || byEnd(a, b)); // 오래 버티는 것부터
-    ends.all = [...ends.win, ...ends.open, ...ends.risk];
+    ends.trap.sort(byEnd);
+    ends.all = [...ends.win, ...ends.open, ...ends.risk, ...ends.trap];
     ctx.ends.set(key, ends);
   }
   return ends;
@@ -233,16 +283,16 @@ function replies(ctx, end) {
 // 낼 수 있는 단어를 끝 글자로 묶어 좋은 순서로: 필승(빠른 것) → 미정(점수 높은 것) → 위험(점수 높은 것, 같으면 오래 버티는 것)
 export function rankEnds(ctx, lastChar, used, model, { explore = false, standardOnly = false, early = false } = {}) {
   const value = scorer(model, explore);
-  const ends = endsFor(ctx, lastChar);
+  const ends = endsFor(ctx, lastChar, phaseOf(ctx, used, early));
   const out = [];
-  for (const verdict of ['win', 'open', 'risk']) {
+  for (const tier of ['win', 'open', 'risk', 'trap']) { // trap: 받자마자 막히는 초반 글자. 이기지만 맨 뒤에 둔다
+    const verdict = tier === 'trap' ? 'win' : tier;
     const ranked = [];
-    for (const group of ends[verdict]) {
-      if (earlyBlocked(ctx, group.end, early)) continue;
+    for (const group of ends[tier]) {
       const words = unusedWords(ctx, group, used, standardOnly);
-      if (words.length) ranked.push({ end: group.end, verdict, depth: group.depth, score: value(group.end), words });
+      if (words.length) ranked.push({ end: group.end, verdict, depth: group.depth, score: value(group.end), words, trap: tier === 'trap' });
     }
-    if (verdict !== 'win') ranked.sort((a, b) => b.score - a.score); // 안정 정렬이라 동점은 미리 정해 둔 순서를 따른다
+    if (tier !== 'win') ranked.sort((a, b) => b.score - a.score); // 안정 정렬이라 동점은 미리 정해 둔 순서를 따른다
     out.push(...ranked);
   }
   return out;
@@ -261,8 +311,9 @@ function firstUnused(group, used) {
 }
 
 // 글자 ch 를 받은 쪽의 결과: 1 이김, -1 짐, 0 모름. used 는 읽는 동안 잠깐 바꿨다가 되돌린다.
-function solve(ctx, ch, used, depth) {
-  const all = endsFor(ctx, ch).all;
+// early: 초반 한방 금지를 따르는 판인가. 읽는 도중 6단어를 넘으면 제한이 풀린 것으로 읽는다.
+function solve(ctx, ch, used, depth, early) {
+  const all = endsFor(ctx, ch, phaseOf(ctx, used, early)).all;
   if (all.length > STATIC_LIMIT) return 0;
   const moves = [];
   for (const group of all) {
@@ -274,7 +325,7 @@ function solve(ctx, ch, used, depth) {
   let best = -1;
   for (const [end, word] of moves) {
     used.add(word);
-    const result = -solve(ctx, end, used, depth - 1);
+    const result = -solve(ctx, end, used, depth - 1, early);
     used.delete(word);
     if (result === 1) return 1;
     if (result === 0) best = 0;
@@ -284,11 +335,11 @@ function solve(ctx, ch, used, depth) {
 
 // 최강의 선택: 필승 분석의 필승 → 읽어서 이기는 길 → 모르는 길(학습 점수 높은 것, 미정 먼저) → 읽어서 지는 길.
 // rankEnds 를 통째로 만들지 않고, 정렬해 둔 순서를 따라가며 필요한 묶음만 본다.
-// ponytail: 초반(early)에는 한방단어 묶음만 건너뛴다. 6수 읽기 안에서는 초반 제한을 따지지 않는 근사다.
 function bestEnd(ctx, lastChar, used, model, explore, standardOnly, depth, early) {
   const value = scorer(model, explore);
-  const ends = endsFor(ctx, lastChar);
-  const win = ends.win.find((group) => !earlyBlocked(ctx, group.end, early) && hasUnused(ctx, group, used, standardOnly));
+  const phase = phaseOf(ctx, used, early);
+  const ends = endsFor(ctx, lastChar, phase);
+  const win = ends.win.find((group) => hasUnused(ctx, group, used, standardOnly));
   if (win) return win;
   let lost = null;
   let lostScore = -Infinity;
@@ -296,13 +347,12 @@ function bestEnd(ctx, lastChar, used, model, explore, standardOnly, depth, early
     let best = null;
     let bestScore = -Infinity;
     for (const group of groups) {
-      if (earlyBlocked(ctx, group.end, early)) continue;
       let result = 0;
-      if (depth > 0 && (group.fan ??= endsFor(ctx, group.end).all.length) <= STATIC_LIMIT) {
+      if (depth > 0 && (group.fan ??= endsFor(ctx, group.end, Math.min(phase + 1, EARLY_PLIES)).all.length) <= STATIC_LIMIT) {
         const word = firstUnused(group, used);
         if (word === null) continue;
         used.add(word);
-        result = -solve(ctx, group.end, used, depth - 1);
+        result = -solve(ctx, group.end, used, depth - 1, early);
         used.delete(word);
         if (result === 1) return group;
       }
@@ -315,12 +365,24 @@ function bestEnd(ctx, lastChar, used, model, explore, standardOnly, depth, early
     }
     if (best) return best;
   }
-  return lost;
+  return lost ?? ends.trap.find((group) => hasUnused(ctx, group, used, standardOnly)) ?? null;
 }
 
 const PLAYABLE = 100; // 이을 표준어가 이만큼은 있어야 사람이 이을 만한 글자로 본다
 
-export function chooseMove(ctx, lastChar, used, model, level, { explore = false, rng = Math.random, standardOnly = false, playable = PLAYABLE, depth = DEPTH, early = false } = {}) {
+// 보통이 이번 수에 고를 묶음들: 어느 쪽도 이기지 않는 글자 → (없으면) 이기는 글자 → (그것도 없으면) 지는 글자.
+// 다만 chance 의 확률로 판정을 보지 않고 고르는 실수를 한다. 실수가 없으면 최강만큼 이기기 어렵다(rules.js 의 mistake).
+function normalEnds(all, chance, rng) {
+  if (chance > 0 && rng() < chance) return all;
+  for (const verdict of ['open', 'win', 'risk']) {
+    const some = all.filter((g) => g.verdict === verdict && !g.trap);
+    if (some.length) return some;
+  }
+  return all;
+}
+
+// mistake: 보통 난이도가 한 수에서 실수할 확률은 mistake × 지금까지 나온 단어 수. 그래서 판이 끝없이 늘어지지 않는다.
+export function chooseMove(ctx, lastChar, used, model, level, { explore = false, rng = Math.random, standardOnly = false, playable = PLAYABLE, depth = DEPTH, early = false, mistake = 0 } = {}) {
   const pick = (list) => list[Math.floor(rng() * list.length)];
   if (level === 'hard') {
     // 표준어만 아는 상대는 읽지 않는다 (읽기는 모든 말을 안다고 가정한다)
@@ -328,8 +390,9 @@ export function chooseMove(ctx, lastChar, used, model, level, { explore = false,
     return best ? pick(unusedWords(ctx, best, used, standardOnly)) : null;
   }
   // 쉬움·보통은 사람이 이을 만한 글자만 넘긴다. 그런 글자가 없을 때만 가진 수 전체에서 고른다.
-  const all = rankEnds(ctx, lastChar, used, model, { explore, standardOnly: level === 'easy', early });
-  if (!all.length) return null;
+  const ranked = rankEnds(ctx, lastChar, used, model, { explore, standardOnly: level === 'easy', early });
+  if (!ranked.length) return null;
+  const all = level === 'normal' ? normalEnds(ranked, mistake * used.size, rng) : ranked;
   const friendly = all.filter((g) => replies(ctx, g.end) >= playable);
   const ends = friendly.length ? friendly : all;
   if (level === 'normal') {
@@ -349,7 +412,7 @@ export function recommend(ctx, lastChar, used, model, { offset = 0, limit = 30, 
     let read = 0;
     if (g.verdict !== 'win' && depth > 0 && endsFor(ctx, g.end).all.length <= STATIC_LIMIT) {
       used.add(g.words[0]); // 같은 묶음의 말은 어느 것을 내도 판세가 같다
-      read = -solve(ctx, g.end, used, depth - 1) || 0; // -0 을 0 으로
+      read = -solve(ctx, g.end, used, depth - 1, false) || 0; // -0 을 0 으로
       used.delete(g.words[0]);
     }
     const verdict = read === 1 ? 'win' : read === -1 ? 'risk' : g.verdict;

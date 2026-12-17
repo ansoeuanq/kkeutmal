@@ -31,8 +31,9 @@ self.addEventListener('fetch', (event) => {
 });
 
 // 첫 방문에서는 서비스 워커가 페이지보다 늦게 켜져, 그 전에 받은 파일을 놓친다.
-// 페이지가 받은 파일 목록을 알려 주면 빠진 것만 채운다.
+// 페이지가 받은 파일 목록을 알려 주면 빠진 것만 채운다. 방금 받은 것이라 브라우저 캐시에서 꺼내고, 다시 내려받지 않는다.
 self.addEventListener('message', (event) => {
   const urls = Array.isArray(event.data) ? event.data.filter((url) => typeof url === 'string' && mine(url)) : [];
-  event.waitUntil(store((cache) => Promise.all(urls.map(async (url) => (await cache.match(url)) ?? cache.add(url).catch(() => {})))));
+  event.waitUntil(store((cache) => Promise.all(urls.map(async (url) => (await cache.match(url))
+    ?? fetch(url, { cache: 'force-cache' }).then((response) => (response.ok ? cache.put(url, response) : undefined)).catch(() => {})))));
 });
