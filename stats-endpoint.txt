@@ -1,1 +1,1 @@
-https://transaction-should-reflections-fourth.trycloudflare.com
+https://api.trycloudflare.com
