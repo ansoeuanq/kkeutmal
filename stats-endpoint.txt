@@ -1,1 +1,1 @@
-https://origins-cabinet-afterwards-something.trycloudflare.com
+https://api.trycloudflare.com
