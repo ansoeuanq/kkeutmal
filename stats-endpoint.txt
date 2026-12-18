@@ -1,1 +1,1 @@
-https://api.trycloudflare.com
+https://dreams-trainers-landing-juice.trycloudflare.com
