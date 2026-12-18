@@ -1,1 +1,1 @@
-https://arbitrary-example-costs-holland.trycloudflare.com
+https://api.trycloudflare.com
